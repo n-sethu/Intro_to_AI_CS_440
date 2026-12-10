@@ -12,7 +12,7 @@ representations below are therefore defined *relative to the searching bot*
 and summarize how belief mass is arranged around it, which is what a search
 policy acts on:
 
-  * tabular (10)   : Nikhil's features, shared with the regression model.
+  * tabular (10)   : shared with the regression model
   * distance bands : belief mass at shortest-path distance 1-2, 3-4, 5-8, 9-16,
                      17-32 and >32 from the bot (a radial profile of the belief
                      that is invariant to the layout and to rotations).

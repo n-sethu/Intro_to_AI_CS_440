@@ -1,6 +1,6 @@
 """Interface to the remaining-moves regressor used by the extension.
 
-The extension only needs ONE thing from Nikhil's model:
+The extension only needs ONE thing from the regression model:
 
     model.predict(states, features) -> np.ndarray of shape (N,)
 
@@ -13,7 +13,7 @@ Load it with   --model some.module:loader [--model-arg path/to/weights]
 `loader(model_arg)` (or `loader()` without --model-arg) must return either an
 object with that predict method or a plain function predict(states, features).
 
-Until Nikhil's model exists, `--model builtin:path.npz` uses the stand-in ridge
+Until the regression model exists, `--model builtin:path.npz` uses the stand-in ridge
 model below, trained with:
     python -m Project3.remaining_moves_model --episodes Project3/episodes --out Project3/results/ridge_model.npz
 It is a quadratic ridge regression on the 10 tabular features, trained on the
