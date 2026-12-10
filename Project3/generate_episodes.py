@@ -1,5 +1,3 @@
-"""Generate paired Type B search episodes from the Project 2 policies."""
-
 import argparse
 from collections import deque
 from pathlib import Path
@@ -25,8 +23,8 @@ FEATURE_NAMES = (
 
 
 def shortest_path_distances(ship, start):
-    """Return unnormalized BFS distances, with -1 for blocked cells."""
     distances = np.full(ship.grid.shape, -1, dtype=np.int32)
+    # Start at the bot. Every time we cross an open edge the distance increases by one.
     distances[start] = 0
     queue = deque([start])
     while queue:
@@ -40,6 +38,7 @@ def shortest_path_distances(ship, start):
 
 def spatial_snapshot(bot, distances, probabilities):
     state = np.zeros((4, *bot.ship.grid.shape), dtype=np.float32)
+    # Store layout, belief, position, and scaled path distances in four channels.
     state[0] = bot.ship.grid == 1
     rows, cols = bot.cells.T
     state[1, rows, cols] = probabilities
@@ -50,8 +49,10 @@ def spatial_snapshot(bot, distances, probabilities):
 
 def tabular_snapshot(bot, distances, probabilities, dead_ends):
     rows, cols = bot.cells.T
+    # Read distances in the same cell order as the belief array.
     path_distances = distances[rows, cols]
     manhattan_distances = np.abs(bot.cells - bot.position).sum(axis=1)
+    # Ignore zero belief when taking logs for entropy.
     positive = probabilities[probabilities > 0]
     neighbors = bot.ship.get_open_neighbors(bot.position)
     # Use the nearest peak when several cells have equal maximum probability.
@@ -73,7 +74,6 @@ def tabular_snapshot(bot, distances, probabilities, dead_ends):
 
 
 def generate_episode(bot):
-    """Record the initial state and each completed Project 2 search round."""
     states, features, move_counts, scan_counts = [], [], [], []
     dead_ends = np.array([
         len(bot.ship.get_open_neighbors(tuple(cell))) == 1 for cell in bot.cells
@@ -84,10 +84,12 @@ def generate_episode(bot):
     for round_index in range(len(bot.open_cells) + 2):
         probabilities = bot.probabilities
         distances = shortest_path_distances(bot.ship, bot.position)
+        # Record this state before taking the next step and changing the belief.
         states.append(spatial_snapshot(bot, distances, probabilities))
         features.append(tabular_snapshot(bot, distances, probabilities, dead_ends))
         move_counts.append(bot.move_actions)
         scan_counts.append(bot.detector_actions)
+        # Keep the final successful snapshot so the remaining-move target ends at zero.
         if bot.found:
             status = "found"
             break
@@ -96,11 +98,11 @@ def generate_episode(bot):
         try:
             bot.step()
         except RuntimeError as exc:
-            status, error = "error", str(exc)
+            status, error = "error", str(error_details)
             break
 
     moves = np.asarray(move_counts, dtype=np.int32)
-    # NaN marks an unknown completion time for an unsuccessful episode.
+    # NaN marks an unknown completion time for an unsuccessful episode. (usually never happens)
     remaining = (moves[-1] - moves).astype(np.float32) if status == "found" else np.full(
         moves.shape, np.nan, dtype=np.float32
     )
@@ -118,9 +120,11 @@ def generate_episode(bot):
 
 
 def generate_episodes(D=D, n_trials=N, seed=SEED, output_dir=OUTPUT_DIR):
+    grid_size = D
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    for scenario in build_scenarios(D=D, n_trials=n_trials, seed=seed):
+    for scenario in build_scenarios(D=grid_size, n_trials=n_trials, seed=seed):
+        # Give both policies the same ship, start, target, and seed.
         for bot_class in (BaselineTypeBBot, ImprovedTypeBBot):
             bot = bot_class(
                 scenario.ship, scenario.start, scenario.lost_bot,
@@ -128,13 +132,14 @@ def generate_episodes(D=D, n_trials=N, seed=SEED, output_dir=OUTPUT_DIR):
             )
             policy = bot_class.__name__
             episode = generate_episode(bot)
-            path = output_dir / f"D{D}_seed{seed}_{scenario.scenario_id:04d}_{policy}.npz"
+            path = output_dir / f"D{grid_size}_seed{seed}_{scenario.scenario_id:04d}_{policy}.npz"
+            # Write the whole archive before putting it under its final filename.
             with NamedTemporaryFile(dir=output_dir, delete=False) as temporary:
                 temporary_path = Path(temporary.name)
                 try:
                     np.savez_compressed(
                         temporary, **episode,
-                        scenario_id=scenario.scenario_id, seed=seed, grid_size=D,
+                        scenario_id=scenario.scenario_id, seed=seed, grid_size=grid_size,
                         layout_seed=scenario.layout_seed, bot_seed=scenario.bot_seed,
                         alpha=ALPHA, policy=policy, start=scenario.start,
                     )
@@ -146,7 +151,7 @@ def generate_episodes(D=D, n_trials=N, seed=SEED, output_dir=OUTPUT_DIR):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description="Generate paired search episodes for the two Type B bots.")
     parser.add_argument("--grid-size", type=int, default=D)
     parser.add_argument("--trials", type=int, default=N, help="Number of paired scenarios")
     parser.add_argument("--seed", type=int, default=SEED)

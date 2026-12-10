@@ -11,7 +11,7 @@ set -euo pipefail
 repo_root="${SLURM_SUBMIT_DIR:-$(cd -- "$(dirname -- "$0")/.." && pwd)}"
 cd "$repo_root"
 
-# Give each array task an independent scenario seed and unique output filenames.
+# Change the seed per array task so output filenames stay unique.
 seed=$(( ${SEED:-440} + ${SLURM_ARRAY_TASK_ID:-0} ))
 
 # Keep NumPy's native thread pools within the Slurm CPU allocation.

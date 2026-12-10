@@ -1,31 +1,3 @@
-"""State-level analysis: can a single state tell us which policy produced it?
-
-Design
-------
-* Two samplings of states (both exclude round 0, which is identical for both
-  policies, and the terminal "found" snapshot):
-    - matched (primary): for each paired scenario, pick up to K move counts m
-      in the range both policies reach and take each policy's latest state with
-      at most m moves (rounds can contain many moves, so exact ties are rare). Both
-      classes then have the same layouts and the same progress distribution,
-      so any separability comes from how the belief and the bot's position are
-      arranged, not from "the baseline runs longer".
-    - all: up to K uniformly sampled states per episode. Shows how separable the
-      policies are in practice, progress included.
-* Cross-validation is grouped by scenario: both episodes of a scenario, and
-  every state from them, are always in the same fold. Otherwise a classifier
-  could match near-duplicate states from the same trajectory or layout.
-* Models (all hand-written in analysis_common): majority class; L2 logistic
-  regression on several feature sets; logistic regression on PCA components of
-  the egocentric belief map; a one-hidden-layer MLP as a nonlinear check.
-* Explanation: standardized mean differences (SMD) of every feature between
-  policies on the matched sample, with scenario-clustered bootstrap CIs;
-  standardized logistic coefficients; mean egocentric belief maps per policy.
-
-Usage (from the repo root):
-    python -m Project3.classify_states --episodes Project3/episodes --out Project3/results/state_level
-"""
-
 import argparse
 import json
 from pathlib import Path
@@ -46,78 +18,92 @@ TIMING_FEATURES = ("belief_at_bot", "shortest_path_distance_to_peak", "neighbor_
 POLS = (BASELINE, IMPROVED)
 
 
-# --------------------------------------------------------------------------
 # Dataset construction
-# --------------------------------------------------------------------------
 
-def _usable_rounds(ep):
-    """Round indices that are neither the shared initial state nor terminal."""
-    T = len(ep["move_counts"])
-    last = T - 1 if ep["found"] else T
+def _usable_rounds(episode):
+    snapshot_count = len(episode["move_counts"])
+    # Skip the shared starting snapshot and the final snapshot when it found the bot.
+    last = snapshot_count - 1 if episode["found"] else snapshot_count
     return np.arange(1, last)
 
 
-def _state(pol, ep, t, align):
-    """State tensor and tabular features for round t under the chosen alignment."""
-    if align == "decision" and pol == BASELINE:
-        st = decision_state_baseline(ep["states"][t], ep["states"][t + 1])
-        return st, tabular_from_state(st)
-    return ep["states"][t], ep["tabular_features"][t]
+def _state(policy, episode, round_index, align):
+    if align == "decision" and policy == BASELINE:
+        state = decision_state_baseline(episode["states"][round_index], episode["states"][round_index + 1])
+        return state, tabular_from_state(state)
+    return episode["states"][round_index], episode["tabular_features"][round_index]
 
 
 def build_dataset(episode_dir, per_episode=40, seed=0, mode="matched", align="decision"):
     rng = np.random.default_rng(seed)
     pairs = pair_episodes(load_metadata(episode_dir))
-    X, P, E, y, g, rounds = [], [], [], [], [], []
-    for gi, (key, pair) in enumerate(pairs.items()):
-        eps = {pol: load_episode(pair[pol]["path"], ("states", "tabular_features", "move_counts",
+    structure_rows = []
+    progress_rows = []
+    belief_rows = []
+    policy_labels = []
+    scenario_groups = []
+    rounds = []
+    for group_index, pair in enumerate(pairs.values()):
+        # Load both trajectories before choosing their sample rounds.
+        episodes = {policy: load_episode(pair[policy]["path"], ("states", "tabular_features", "move_counts",
                                                      "scan_counts", "found"))
-               for pol in (BASELINE, IMPROVED)}
-        picks = {}
-        rounds_ok = {pol: _usable_rounds(ep) for pol, ep in eps.items()}
+               for policy in (BASELINE, IMPROVED)}
+        selected_rounds = {}
+        rounds_ok = {policy: _usable_rounds(episode) for policy, episode in episodes.items()}
         if align == "decision":  # Baseline needs the next snapshot's post-scan belief
             last = rounds_ok[BASELINE].max(initial=0)
             rounds_ok[BASELINE] = rounds_ok[BASELINE][rounds_ok[BASELINE] + 1 <= last]
         if mode == "matched":
-            # A Project 2 round can contain many moves, so exact move counts rarely
-            # coincide. Pick target move counts m reachable by both policies and take,
-            # for each policy, its last usable state with move count <= m.
-            rs = rounds_ok
-            if any(r.size == 0 for r in rs.values()):
+            # Match each bot at its latest round at or below the same move count.
+            usable_rounds = rounds_ok
+            if any(round_options.size == 0 for round_options in usable_rounds.values()):
                 continue
-            mcs = {pol: eps[pol]["move_counts"][rs[pol]] for pol in eps}
-            lo = max(int(m.min()) for m in mcs.values())
-            hi = min(int(m.max()) for m in mcs.values())
-            if hi < lo:
+            usable_move_counts = {policy: episodes[policy]["move_counts"][usable_rounds[policy]] for policy in episodes}
+            minimum_moves = max(int(move_counts.min()) for move_counts in usable_move_counts.values())
+            maximum_moves = min(int(move_counts.max()) for move_counts in usable_move_counts.values())
+            # Skip a pair when the two policies have no overlapping move counts.
+            if maximum_moves < minimum_moves:
                 continue
-            targets = rng.choice(np.arange(lo, hi + 1), size=min(per_episode, hi - lo + 1), replace=False)
-            seen, pairs_t = set(), []
-            for m in sorted(targets):
-                pick = tuple(int(rs[pol][np.searchsorted(mcs[pol], m, side="right") - 1]) for pol in POLS)
+            targets = rng.choice(np.arange(minimum_moves, maximum_moves + 1), size=min(per_episode, maximum_moves - minimum_moves + 1), replace=False)
+            seen, matched_rounds = set(), []
+            for move_count in sorted(targets):
+                matched_pair = []
+                for policy in POLS:
+                    index = np.searchsorted(usable_move_counts[policy], move_count, side="right") - 1
+                    matched_pair.append(int(usable_rounds[policy][index]))
+                pick = tuple(matched_pair)
+                # Several move counts can select the same two snapshots. Keep the pair once.
                 if pick not in seen:
-                    seen.add(pick); pairs_t.append(pick)
-            for j, pol in enumerate(POLS):
-                picks[pol] = [pt[j] for pt in pairs_t]
+                    seen.add(pick)
+                    matched_rounds.append(pick)
+            for policy_index, policy in enumerate(POLS):
+                selected_rounds[policy] = [matched_pair[policy_index] for matched_pair in matched_rounds]
         else:
-            for pol, ep in eps.items():
-                r = rounds_ok[pol]
-                picks[pol] = rng.choice(r, size=min(per_episode, r.size), replace=False).tolist() if r.size else []
-        for label, pol in enumerate((BASELINE, IMPROVED)):
-            ep = eps[pol]
-            for t in picks[pol]:
-                st, tab = _state(pol, ep, t, align)
-                X.append(structural_features(st, tab))
-                E.append(egocentric_belief(st))
-                P.append([ep["move_counts"][t], ep["scan_counts"][t]])
-                y.append(label); g.append(gi); rounds.append(t)
-    return dict(X=np.array(X), E=np.array(E, np.float32), P=np.array(P, float),
-                y=np.array(y, float), groups=np.array(g), rounds=np.array(rounds),
+            for policy in episodes:
+                round_options = rounds_ok[policy]
+                selected_rounds[policy] = []
+                if round_options.size:
+                    sample_size = min(per_episode, round_options.size)
+                    selected_rounds[policy] = rng.choice(
+                        round_options, size=sample_size, replace=False
+                    ).tolist()
+        # Add the two policies' features and labels in the same order.
+        for label, policy in enumerate((BASELINE, IMPROVED)):
+            episode = episodes[policy]
+            for round_index in selected_rounds[policy]:
+                state, tabular_features = _state(policy, episode, round_index, align)
+                structure_rows.append(structural_features(state, tabular_features))
+                belief_rows.append(egocentric_belief(state))
+                progress_rows.append([episode["move_counts"][round_index], episode["scan_counts"][round_index]])
+                policy_labels.append(label)
+                scenario_groups.append(group_index)
+                rounds.append(round_index)
+    return dict(X=np.array(structure_rows), E=np.array(belief_rows, np.float32), P=np.array(progress_rows, float),
+                y=np.array(policy_labels, float), groups=np.array(scenario_groups), rounds=np.array(rounds),
                 feature_names=np.array(STRUCTURAL_NAMES), progress_names=np.array(PROGRESS_NAMES))
 
 
-# --------------------------------------------------------------------------
 # Models and cross-validation
-# --------------------------------------------------------------------------
 
 class PCALogistic:
     def __init__(self, k=20, extra=None, lam=1e-3):
@@ -147,82 +133,113 @@ def feature_sets(ds, n_tab=len(TABULAR_NAMES)):
     }
 
 
-def _fit_predict(kind, data, tr, te, y):
+def _fit_predict(kind, data, train_indices, test_indices, policy_labels):
+    # The PCA models learn their directions from the training fold.
     if kind == "lr":
-        return LogisticRegression().fit(data[tr], y[tr]).predict_proba(data[te])
-    if kind == "mlp":
-        return MLPClassifier().fit(data[tr], y[tr]).predict_proba(data[te])
-    if kind == "pca":
-        return PCALogistic().fit(data[tr], y[tr]).predict_proba(data[te])
-    if kind == "pca+":
-        X, E = data
-        pca = PCA(20).fit(E[tr])
-        Z = np.hstack([X, pca.transform(E)])
-        return LogisticRegression().fit(Z[tr], y[tr]).predict_proba(Z[te])
-    raise ValueError(kind)
+        model = LogisticRegression()
+    elif kind == "mlp":
+        model = MLPClassifier()
+    elif kind == "pca":
+        model = PCALogistic()
+    elif kind == "pca+":
+        structure, belief_crops = data
+        pca = PCA(20).fit(belief_crops[train_indices])
+        data = np.hstack([structure, pca.transform(belief_crops)])
+        model = LogisticRegression()
+    else:
+        raise ValueError(kind)
+
+    model.fit(data[train_indices], policy_labels[train_indices])
+    return model.predict_proba(data[test_indices])
 
 
 def cross_validate(ds, k=5, seed=0):
-    y, groups = ds["y"], ds["groups"]
+    policy_labels, groups = ds["y"], ds["groups"]
     results = {}
+    # Keep nearby states and both policies for each ship in the same fold.
     folds = list(group_kfold(groups, k, seed))
-    maj = []
-    for tr, te in folds:
-        maj.append(np.mean(y[te] == (y[tr].mean() >= 0.5)))
-    results["majority class"] = dict(accuracy=float(np.mean(maj)), auc=0.5, log_loss=None)
-    oof_store = {}
+    majority_accuracies = []
+    # Use the most common training label as the baseline for each fold.
+    for train_indices, test_indices in folds:
+        majority_accuracies.append(np.mean(policy_labels[test_indices] == (policy_labels[train_indices].mean() >= 0.5)))
+    results["majority class"] = dict(accuracy=float(np.mean(majority_accuracies)), auc=0.5, log_loss=None)
+    predictions_by_model = {}
     for name, (kind, data) in feature_sets(ds).items():
-        oof = np.zeros_like(y)
-        for tr, te in folds:
-            oof[te] = _fit_predict(kind, data, tr, te, y)
-        fold_acc = [np.mean((oof[te] >= .5) == y[te]) for _, te in folds]
+        # Fill each row with a prediction from a model trained on other scenarios.
+        held_out_predictions = np.zeros_like(policy_labels)
+        for train_indices, test_indices in folds:
+            held_out_predictions[test_indices] = _fit_predict(kind, data, train_indices, test_indices, policy_labels)
+        fold_acc = [np.mean((held_out_predictions[test_indices] >= .5) == policy_labels[test_indices]) for _, test_indices in folds]
         # Episode-level vote: average log-odds of the sampled states of each episode.
-        ep_id = groups * 2 + y.astype(int)
-        lo = np.log(np.clip(oof, 1e-9, 1 - 1e-9) / np.clip(1 - oof, 1e-9, 1))
-        ep_ids = np.unique(ep_id)
-        ep_score = np.array([lo[ep_id == e].mean() for e in ep_ids])
-        ep_y = ep_ids % 2
+        episode_id = groups * 2 + policy_labels.astype(int)
+        log_odds = np.log(np.clip(held_out_predictions, 1e-9, 1 - 1e-9) / np.clip(1 - held_out_predictions, 1e-9, 1))
+        episode_ids = np.unique(episode_id)
+        episode_scores = np.array([log_odds[episode_id == episode].mean() for episode in episode_ids])
+        episode_labels = episode_ids % 2
         results[name] = dict(
-            accuracy=float(np.mean((oof >= .5) == y)),
+            accuracy=float(np.mean((held_out_predictions >= .5) == policy_labels)),
             accuracy_fold_sd=float(np.std(fold_acc, ddof=1)),
-            auc=roc_auc(y, oof), log_loss=log_loss(y, oof),
-            episode_vote_accuracy=float(np.mean((ep_score > 0) == ep_y)),
+            auc=roc_auc(policy_labels, held_out_predictions), log_loss=log_loss(policy_labels, held_out_predictions),
+            episode_vote_accuracy=float(np.mean((episode_scores > 0) == episode_labels)),
         )
-        oof_store[name] = oof
-    return results, oof_store
+        predictions_by_model[name] = held_out_predictions
+    return results, predictions_by_model
 
 
-# --------------------------------------------------------------------------
 # Explanation
-# --------------------------------------------------------------------------
 
 def smd_table(ds, n_boot=2000, seed=0):
-    """Standardized mean difference (improved - baseline)/pooled sd per feature,
-    with a bootstrap CI that resamples whole scenarios."""
-    X = np.hstack([ds["X"], ds["P"]])
-    names = list(ds["feature_names"]) + list(ds["progress_names"])
-    y, g = ds["y"].astype(bool), ds["groups"]
+    features = np.hstack([ds["X"], ds["P"]])
+    feature_names = list(ds["feature_names"]) + list(ds["progress_names"])
+    is_improved = ds["y"].astype(bool)
+    scenario_groups = ds["groups"]
 
-    def smd(idx):
-        a, b = X[idx][~y[idx]], X[idx][y[idx]]
-        sd = np.sqrt((a.var(axis=0, ddof=1) + b.var(axis=0, ddof=1)) / 2)
-        sd[sd < 1e-12] = np.inf
-        return (b.mean(axis=0) - a.mean(axis=0)) / sd
+    def standardized_difference(sample_indices):
+        # Split the selected feature rows by policy.
+        sample_features = features[sample_indices]
+        sample_is_improved = is_improved[sample_indices]
+        baseline = sample_features[~sample_is_improved]
+        improved = sample_features[sample_is_improved]
 
-    point = smd(np.arange(len(y)))
+        # Scale the difference by the usual spread of each feature.
+        baseline_variance = baseline.var(axis=0, ddof=1)
+        improved_variance = improved.var(axis=0, ddof=1)
+        pooled_deviation = np.sqrt((baseline_variance + improved_variance) / 2)
+        pooled_deviation[pooled_deviation < 1e-12] = np.inf
+        return (improved.mean(axis=0) - baseline.mean(axis=0)) / pooled_deviation
+
+    observed = standardized_difference(np.arange(len(is_improved)))
     rng = np.random.default_rng(seed)
-    uniq = np.unique(g)
-    members = {u: np.flatnonzero(g == u) for u in uniq}
-    boots = []
+    scenario_ids = np.unique(scenario_groups)
+    rows_by_scenario = {
+        scenario_id: np.flatnonzero(scenario_groups == scenario_id)
+        for scenario_id in scenario_ids
+    }
+
+    # Draw whole scenarios so each draw keeps related snapshots together.
+    bootstrap_differences = []
     for _ in range(n_boot):
-        pick = rng.choice(uniq, size=uniq.size, replace=True)
-        boots.append(smd(np.concatenate([members[u] for u in pick])))
-    lo, hi = np.quantile(np.array(boots), [.025, .975], axis=0)
-    means_b = X[~y].mean(axis=0); means_i = X[y].mean(axis=0)
-    rows = [dict(feature=n, mean_baseline=float(mb), mean_improved=float(mi), smd=float(s),
-                 ci95=(float(l), float(h)))
-            for n, mb, mi, s, l, h in zip(names, means_b, means_i, point, lo, hi)]
-    return sorted(rows, key=lambda r: -abs(r["smd"]))
+        sampled_scenarios = rng.choice(scenario_ids, size=scenario_ids.size, replace=True)
+        sample_indices = np.concatenate([
+            rows_by_scenario[scenario_id] for scenario_id in sampled_scenarios
+        ])
+        bootstrap_differences.append(standardized_difference(sample_indices))
+    lower_bounds, upper_bounds = np.quantile(np.array(bootstrap_differences), [.025, .975], axis=0)
+
+    baseline_means = features[~is_improved].mean(axis=0)
+    improved_means = features[is_improved].mean(axis=0)
+    rows = []
+    for index, feature_name in enumerate(feature_names):
+        rows.append({
+            "feature": feature_name,
+            "mean_baseline": float(baseline_means[index]),
+            "mean_improved": float(improved_means[index]),
+            "smd": float(observed[index]),
+            "ci95": (float(lower_bounds[index]), float(upper_bounds[index])),
+        })
+
+    # List the largest differences first, whether positive or negative.
+    return sorted(rows, key=lambda row: -abs(row["smd"]))
 
 
 def accuracy_by_progress(ds, oof, n_bins=5):
@@ -244,9 +261,7 @@ def full_fit_coefficients(ds):
     return sorted(rows, key=lambda r: -abs(r["coef_per_sd"]))
 
 
-# --------------------------------------------------------------------------
 # Report outputs
-# --------------------------------------------------------------------------
 
 def plots(ds, smd_rows, prog_rows, out_dir, tag):
     try:
@@ -274,20 +289,26 @@ def plots(ds, smd_rows, prog_rows, out_dir, tag):
     ax[2].plot(EGO_RADIUS, EGO_RADIUS, "k+", ms=10)
     fig.colorbar(im, ax=ax[2], fraction=.046)
     for a in ax:
-        a.set_xticks([]); a.set_yticks([])
-    fig.tight_layout(); fig.savefig(out_dir / f"egocentric_belief_{tag}.png", dpi=150); plt.close(fig)
+        a.set_xticks([])
+        a.set_yticks([])
+    fig.tight_layout()
+    fig.savefig(out_dir / f"egocentric_belief_{tag}.png", dpi=150)
+    plt.close(fig)
 
     rows = smd_rows[:15][::-1]
     fig, a = plt.subplots(figsize=(7, 5.5))
     s = np.array([r["smd"] for r in rows])
-    lo = np.array([r["ci95"][0] for r in rows]); hi = np.array([r["ci95"][1] for r in rows])
+    lo = np.array([r["ci95"][0] for r in rows])
+    hi = np.array([r["ci95"][1] for r in rows])
     a.barh(range(len(rows)), s, color=np.where(s > 0, "#3b6ea8", "#c0504d"))
     a.errorbar(s, range(len(rows)), xerr=[s - lo, hi - s], fmt="none", ecolor="#333", lw=1)
     a.set_yticks(range(len(rows)), [r["feature"] for r in rows])
     a.axvline(0, color="#888", lw=1)
     a.set_xlabel("Standardized mean difference (improved - baseline)")
     a.spines[["top", "right"]].set_visible(False)
-    fig.tight_layout(); fig.savefig(out_dir / f"feature_smd_{tag}.png", dpi=150); plt.close(fig)
+    fig.tight_layout()
+    fig.savefig(out_dir / f"feature_smd_{tag}.png", dpi=150)
+    plt.close(fig)
 
     from .analysis_common import Standardizer
     Z = Standardizer().fit(ds["X"]).transform(ds["X"])
@@ -301,7 +322,9 @@ def plots(ds, smd_rows, prog_rows, out_dir, tag):
           title="Structural features, first two principal components")
     a.legend(frameon=False, markerscale=3)
     a.spines[["top", "right"]].set_visible(False)
-    fig.tight_layout(); fig.savefig(out_dir / f"pca_structural_{tag}.png", dpi=150); plt.close(fig)
+    fig.tight_layout()
+    fig.savefig(out_dir / f"pca_structural_{tag}.png", dpi=150)
+    plt.close(fig)
 
 
 def markdown(tag, ds, cv, smd_rows, prog_rows, coefs):
@@ -335,7 +358,8 @@ CONFIGS = (("matched", "decision"), ("matched", "recorded"), ("all", "decision")
 
 
 def run(episode_dir, out_dir, per_episode, seed, make_plots=True):
-    out_dir = Path(out_dir); out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
     md, js = ["# State-level analysis", "",
               "Alignment 'decision' compares both policies right after a scan at the bot's position "
               "(primary). 'recorded' uses the snapshots as stored, where Baseline has not yet scanned "
@@ -364,12 +388,12 @@ def run(episode_dir, out_dir, per_episode, seed, make_plots=True):
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--episodes", type=Path, default=Path(__file__).resolve().parent / "episodes")
-    ap.add_argument("--out", type=Path, default=Path(__file__).resolve().parent / "results" / "state_level")
-    ap.add_argument("--per-episode", type=int, default=40, help="states sampled per episode")
-    ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--no-plots", action="store_true")
-    a = ap.parse_args()
-    run(a.episodes, a.out, a.per_episode, a.seed, not a.no_plots)
-    print((a.out / "state_level_summary.md").read_text())
+    parser = argparse.ArgumentParser(description="Predict which search policy produced each saved state.", formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--episodes", type=Path, default=Path(__file__).resolve().parent / "episodes")
+    parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parent / "results" / "state_level")
+    parser.add_argument("--per-episode", type=int, default=40, help="states sampled per episode")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--no-plots", action="store_true")
+    args = parser.parse_args()
+    run(args.episodes, args.out, args.per_episode, args.seed, not args.no_plots)
+    print((args.out / "state_level_summary.md").read_text())

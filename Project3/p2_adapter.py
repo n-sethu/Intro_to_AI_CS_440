@@ -1,17 +1,3 @@
-"""Thin layer between the extension experiment and the Project 2 bot classes.
-
-Written against Project2/bots.py as submitted:
-  * LocatorBot.move(cell) only changes position and move_actions. Only a scan
-    (ping) can find the lost bot or rule a cell out.
-  * The lost bot is bot._lost_bot; the detector RNG is bot.rng (random.Random).
-  * BaselineTypeBBot.step(): scan, update, walk to the most likely cell.
-    ImprovedTypeBBot.step(): choose a target by rollouts (bot.planning_rng),
-    walk there, scan, update.
-  * bot.probabilities is a read-only property exp(bot.log_belief).
-An "action" of the improved policy is therefore the choice of its next scan
-location (target cell): walk a shortest path there, then scan.
-"""
-
 import copy
 import random
 from collections import OrderedDict, deque
@@ -53,9 +39,7 @@ _CACHES = ("_sensor_cache", "_distance_cache")
 
 
 def clone(bot, share_caches=True):
-    """Deep copy sharing the ship and geometry. The distance and sensor caches are
-    pure functions of a cell, so clones in one process can share them; pass
-    share_caches=False for a light copy to send to another process."""
+    # Share the ship and geometry. Worker copies can leave out the caches.
     memo = {id(getattr(bot, a)): getattr(bot, a) for a in _SHARED if hasattr(bot, a)}
     saved = {}
     for a in _CACHES:
@@ -73,7 +57,6 @@ def clone(bot, share_caches=True):
 
 
 def reseed(bot, seed):
-    """Same detector and planning randomness in every branch of a repetition."""
     bot.rng = random.Random(seed)
     if hasattr(bot, "planning_rng"):
         bot.planning_rng = np.random.default_rng(seed)
@@ -90,41 +73,40 @@ def set_lost_bot(bot, cell):
 
 def _bfs(bot):
     start = tuple(bot.position)
-    parent = {start: None}
-    dist = {start: 0}
-    q = deque([start])
-    while q:
-        cell = q.popleft()
-        for n in bot.ship.get_open_neighbors(cell):
-            n = tuple(n)
-            if n not in parent:
-                parent[n] = cell
-                dist[n] = dist[cell] + 1
-                q.append(n)
-    return parent, dist
+    # Save the previous cell as we explore so we can trace the route back.
+    parents = {start: None}
+    distances = {start: 0}
+    queue = deque([start])
+    while queue:
+        cell = queue.popleft()
+        for neighbor in bot.ship.get_open_neighbors(cell):
+            neighbor = tuple(neighbor)
+            if neighbor not in parents:
+                parents[neighbor] = cell
+                distances[neighbor] = distances[cell] + 1
+                queue.append(neighbor)
+    return parents, distances
 
 
 def path_distances(bot):
-    """BFS distance (moves) from the bot to every open cell, indexed like bot.cells."""
-    _, dist = _bfs(bot)
-    return np.array([dist.get(tuple(map(int, c)), -1) for c in bot.cells])
+    _, distances = _bfs(bot)
+    return np.array([distances.get(tuple(map(int, cell)), -1) for cell in bot.cells])
 
 
 def shortest_path(bot, target):
-    """Deterministic shortest path from the bot's position to target (inclusive)."""
     target = tuple(int(c) for c in target)
-    parent, _ = _bfs(bot)
-    if target not in parent:
+    parents, _ = _bfs(bot)
+    if target not in parents:
         raise AdapterError(f"{target} unreachable from {bot.position}")
+    # Follow the parents back to the start, then reverse the walk.
     path = []
     while target is not None:
         path.append(target)
-        target = parent[target]
+        target = parents[target]
     return path[::-1]
 
 
 def force_action(bot, target):
-    """One improved-policy round with a chosen target: walk there, then scan."""
     for cell in shortest_path(bot, target)[1:]:
         bot.move(cell)
     bot.update_knowledge(bot.ping())
@@ -132,20 +114,13 @@ def force_action(bot, target):
 
 
 def bot_from_snapshot(policy, scenario, alpha, state, move_actions, detector_actions):
-    """Rebuild a bot at a recorded state directly from its snapshot.
-
-    Replaying ImprovedTypeBBot from the scenario seed is not reproducible across
-    machines: its rollout planner's choices depend on floating-point tie-breaking
-    (argpartition / BLAS), so a replay drifts from the recorded episode after one
-    or two rounds. Everything that defines the search state is in the snapshot:
-    position (channel 2) and belief (channel 1); the RNGs are reseeded for every
-    simulated branch anyway. Probabilities are stored as float32, so the rebuilt
-    belief matches to ~1e-7 relative error."""
+    # Restore the saved belief and position directly. Replaying can drift when scores tie.
     bot = make_bot(policy, scenario, alpha)
     pos = np.unravel_index(np.argmax(state[2]), state[2].shape)
     bot.position = (int(pos[0]), int(pos[1]))
     rows, cols = bot.cells.T
     p = state[1, rows, cols].astype(np.float64)
+    # Convert the saved probabilities to the log beliefs used by Project 2.
     with np.errstate(divide="ignore"):
         lb = np.log(p / p.sum())
     bot.log_belief = lb
@@ -164,8 +139,8 @@ def state_matches(bot, stored_state, atol=1e-5):
 
 
 def run_policy(bot, max_rounds):
-    r = 0
-    while not bot.found and r < max_rounds:
+    round_count = 0
+    while not bot.found and round_count < max_rounds:
         bot.step()
-        r += 1
-    return r
+        round_count += 1
+    return round_count
