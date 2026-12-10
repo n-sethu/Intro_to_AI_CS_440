@@ -1,44 +1,3 @@
-"""Extension: does the remaining-moves model find better actions for the improved bot?
-
-Action. ImprovedTypeBBot.step() picks a target cell by rollouts, walks a shortest
-path there (many moves) and scans. Its decision each round is therefore WHERE TO
-SCAN NEXT. An alternative action is a different scan target.
-
-Stage 1 - screen with the model (cheap)
-  For states s from the improved policy's held-out episodes (each rebuilt by
-  replaying its scenario and checked against the stored snapshot):
-    * candidate targets = the cells the policy itself shortlists
-      (bot._candidates: most likely cells + best information-per-move cells),
-      plus the target it actually chose (its position in the next snapshot);
-    * for target a at path distance d_a, the scan there has three outcomes:
-      FOUND with probability p(a), PING, or NO_PING (probabilities from the
-      belief and the detector model). The model scores
-          Q(s, a) = d_a + P(ping) V(s_a,ping) + P(no ping) V(s_a,no ping)
-      where V is the regressor's predicted moves remaining and s_a,o is the
-      exact post-scan state (FOUND leaves 0 moves);
-    * predicted gain = Q(s, policy target) - min over other targets of Q(s, a).
-
-Stage 2 - verify by simulation (expensive)
-  For the top-K states by predicted gain and K control states (predicted gain
-  <= 0), run M paired repetitions. Each repetition draws one lost-bot location
-  from the bot's current belief (so averages are expected moves from s) and one
-  seed for the detector and planning RNGs, shared by all branches:
-    P: the original policy from s
-    A: walk to the alternative target and scan, then the original policy
-    C: walk to the policy's recorded target and scan, then the original policy
-  P - A answers the question as asked; C - A isolates the choice of target with
-  identical mechanics; C - P checks the mechanics (should be ~0). Per-state
-  Wilcoxon tests with Holm correction; runs hitting the round cap are reported.
-
-Usage (from the repo root):
-    python -m Project3.extension --episodes Project3/episodes --model builtin:Project3/results/ridge_model.npz \
-        --out Project3/results/extension --top-k 10 --controls 5 --reps 100 --jobs 32
-
-Cost: every simulated continuation runs the improved bot's rollout planner, so this
-is the expensive step (about 6 s per continuation on a 20x20 ship, much more at
-50x50). Runs = (top-k + controls) x reps x 3 branches; --no-control drops a third.
-"""
-
 import argparse
 import json
 import math
@@ -56,157 +15,173 @@ from .analysis_common import (IMPROVED, holm, load_episode, load_metadata, pair_
 from .remaining_moves_model import load_model
 
 
-# --------------------------------------------------------------------------
 # Stage 1: screening
-# --------------------------------------------------------------------------
 
 def _snapshots(bot, dead_ends):
     from .generate_episodes import shortest_path_distances, spatial_snapshot, tabular_snapshot
-    probs = bot.probabilities
-    dist = shortest_path_distances(bot.ship, tuple(bot.position))
-    return spatial_snapshot(bot, dist, probs), tabular_snapshot(bot, dist, probs, dead_ends)
+    belief = bot.probabilities
+    distances = shortest_path_distances(bot.ship, tuple(bot.position))
+    return spatial_snapshot(bot, distances, belief), tabular_snapshot(bot, distances, belief, dead_ends)
 
 
-def _post_scan_states(bot, a_idx, dead_ends):
-    """Outcome probabilities and post-scan states for scanning at cell a_idx."""
+def _post_scan_states(bot, target_index, dead_ends):
     from Project2.bots import DetectorResult
-    p = bot.probabilities
-    p = p / p.sum()
-    ping_log, no_log = bot._sensor_logs(int(a_idx))
+    belief = bot.probabilities
+    belief = belief / belief.sum()
+    # Get the chances of a ping or no ping for each possible lost-bot location.
+    ping_log, no_log = bot._sensor_logs(int(target_index))
     with np.errstate(over="ignore"):
-        probs = {DetectorResult.PING: float(p @ np.exp(ping_log)),
-                 DetectorResult.NO_PING: float(p @ np.exp(no_log))}
-    out = []
-    for res, pr in probs.items():
-        if pr <= 1e-12:
+        outcome_probabilities = {DetectorResult.PING: float(belief @ np.exp(ping_log)),
+                 DetectorResult.NO_PING: float(belief @ np.exp(no_log))}
+    outcomes = []
+    for scan_result, probability in outcome_probabilities.items():
+        if probability <= 1e-12:
             continue
-        b = P2.clone(bot)
-        b.position = tuple(int(x) for x in bot.cells[a_idx])
-        b.update_knowledge(res)
-        s, f = _snapshots(b, dead_ends)
-        out.append((pr, s, f))
-    return float(p[a_idx]), out
+        # Use a copy so trying one scan result cannot change the next trial.
+        updated_bot = P2.clone(bot)
+        updated_bot.position = tuple(int(x) for x in bot.cells[target_index])
+        updated_bot.update_knowledge(scan_result)
+        state, features = _snapshots(updated_bot, dead_ends)
+        outcomes.append((probability, state, features))
+    return float(belief[target_index]), outcomes
 
 
 def screen_episode(path, n_trials, per_episode, rng, model, action_set="candidates"):
-    """Rebuild sampled states of one improved-policy episode and score candidate targets."""
-    ep = load_episode(path)
-    T = len(ep["move_counts"])
-    last = T - 1 if ep["found"] else T
-    ok = list(range(0, last - 1))  # need the next snapshot to know the chosen target
-    if not ok:
+    episode = load_episode(path)
+    snapshot_count = len(episode["move_counts"])
+    last = snapshot_count - 1 if episode["found"] else snapshot_count
+    eligible_rounds = list(range(0, last - 1))  # need the next snapshot to know the chosen target
+    if not eligible_rounds:
         return [], 0
-    chosen = sorted(rng.choice(ok, size=min(per_episode, len(ok)), replace=False).tolist())
-    sc = P2.get_scenario(ep["grid_size"], n_trials, ep["seed"], ep["scenario_id"])
-    if (int(sc.layout_seed), int(sc.bot_seed)) != (int(ep["layout_seed"]), int(ep["bot_seed"])):
-        raise P2.AdapterError(f"scenario {ep['scenario_id']} does not match the episode's seeds")
-    alpha = float(ep["alpha"])
+    chosen = sorted(rng.choice(eligible_rounds, size=min(per_episode, len(eligible_rounds)), replace=False).tolist())
+    scenario = P2.get_scenario(episode["grid_size"], n_trials, episode["seed"], episode["scenario_id"])
+    if (int(scenario.layout_seed), int(scenario.bot_seed)) != (int(episode["layout_seed"]), int(episode["bot_seed"])):
+        raise P2.AdapterError(f"scenario {episode['scenario_id']} does not match the episode's seeds")
+    alpha = float(episode["alpha"])
     dead_ends = None
-    out, mismatches = [], 0
-    for t in chosen:
+    candidates, mismatches = [], 0
+    for round_index in chosen:
         # Rebuilt from the snapshot (see p2_adapter.bot_from_snapshot for why not replayed).
-        bot = P2.bot_from_snapshot(IMPROVED, sc, alpha, ep["states"][t],
-                                   ep["move_counts"][t], ep["scan_counts"][t])
+        bot = P2.bot_from_snapshot(IMPROVED, scenario, alpha, episode["states"][round_index],
+                                   episode["move_counts"][round_index], episode["scan_counts"][round_index])
         if dead_ends is None:
             dead_ends = np.array([len(bot.ship.get_open_neighbors(tuple(c))) == 1 for c in bot.cells])
-        nxt = ep["states"][t + 1][2]
-        target = tuple(int(x) for x in np.unravel_index(np.argmax(nxt), nxt.shape))
-        k_pi = bot._cell_index[target]
+        # The next snapshot tells us which scan target the original policy chose.
+        next_position_map = episode["states"][round_index + 1][2]
+        target = tuple(int(x) for x in np.unravel_index(np.argmax(next_position_map), next_position_map.shape))
+        policy_target_index = bot._cell_index[target]
         current = bot._cell_index[tuple(bot.position)]
         if action_set == "all":
-            idx = np.arange(len(bot.cells))
+            target_indices = np.arange(len(bot.cells))
         else:
-            idx = np.asarray(bot._candidates(current))
-        idx = np.unique(np.append(idx, k_pi))
-        if idx.size < 2:
+            target_indices = np.asarray(bot._candidates(current))
+        # Include the original target even if the shortlist did not contain it.
+        target_indices = np.unique(np.append(target_indices, policy_target_index))
+        if target_indices.size < 2:
             continue
-        dist = P2.path_distances(bot)
-        weights, S, F = [], [], []
-        owners = []
-        for j, a in enumerate(idx):
-            _, outs = _post_scan_states(bot, a, dead_ends)
-            for pr, s_, f_ in outs:
-                weights.append(pr); S.append(s_); F.append(f_); owners.append(j)
-        V = np.asarray(model.predict(np.stack(S), np.stack(F)), float).ravel()
-        q = dist[idx].astype(float)
-        np.add.at(q, owners, np.asarray(weights) * V)
-        j_pi = int(np.flatnonzero(idx == k_pi)[0])
-        alt = [j for j in range(idx.size) if j != j_pi]
-        j_best = min(alt, key=lambda j: q[j])
-        out.append(dict(
-            key=(int(ep["seed"]), int(ep["grid_size"]), int(ep["scenario_id"])),
-            round=int(t), moves_so_far=int(ep["move_counts"][t]),
-            observed_remaining=float(ep["moves_remaining"][t]),
-            policy_action=target, alt_action=tuple(int(x) for x in bot.cells[idx[j_best]]),
-            n_actions=int(idx.size), q_policy=float(q[j_pi]), q_alt=float(q[j_best]),
-            dist_policy=int(dist[k_pi]), dist_alt=int(dist[idx[j_best]]),
-            predicted_gain=float(q[j_pi] - q[j_best]),
+        distances = P2.path_distances(bot)
+        weights, outcome_states, outcome_features = [], [], []
+        outcome_targets = []
+        for target_index, target_cell in enumerate(target_indices):
+            _, outcomes = _post_scan_states(bot, target_cell, dead_ends)
+            for probability, outcome_state, features in outcomes:
+                weights.append(probability)
+                outcome_states.append(outcome_state)
+                outcome_features.append(features)
+                outcome_targets.append(target_index)
+        remaining_moves = np.asarray(model.predict(np.stack(outcome_states), np.stack(outcome_features)), float).ravel()
+        # Start with the cost of walking to the scan target.
+        expected_moves = distances[target_indices].astype(float)
+        # Add each scan outcome's remaining moves, weighted by its probability.
+        # Finding the bot at the target adds zero remaining moves.
+        np.add.at(expected_moves, outcome_targets, np.asarray(weights) * remaining_moves)
+        policy_index = int(np.flatnonzero(target_indices == policy_target_index)[0])
+        alternative_indices = [target_index for target_index in range(target_indices.size) if target_index != policy_index]
+        # Compare with the lowest-cost target other than the original choice.
+        best_index = min(alternative_indices, key=lambda index: expected_moves[index])
+        candidates.append(dict(
+            key=(int(episode["seed"]), int(episode["grid_size"]), int(episode["scenario_id"])),
+            round=int(round_index), moves_so_far=int(episode["move_counts"][round_index]),
+            observed_remaining=float(episode["moves_remaining"][round_index]),
+            policy_action=target, alt_action=tuple(int(x) for x in bot.cells[target_indices[best_index]]),
+            n_actions=int(target_indices.size), q_policy=float(expected_moves[policy_index]), q_alt=float(expected_moves[best_index]),
+            dist_policy=int(distances[policy_target_index]), dist_alt=int(distances[target_indices[best_index]]),
+            predicted_gain=float(expected_moves[policy_index] - expected_moves[best_index]),
             bot=P2.clone(bot, share_caches=False)))
-    return out, mismatches
+    return candidates, mismatches
 
 
-# --------------------------------------------------------------------------
 # Stage 2: paired simulation
-# --------------------------------------------------------------------------
 
 def simulate_candidate(args):
-    cand, reps, seed, lost_mode, max_rounds, control = args
-    bot0 = cand["bot"]
-    m0 = bot0.move_actions
+    candidate, reps, seed, lost_mode, max_rounds, control = args
+    starting_bot = candidate["bot"]
+    starting_moves = starting_bot.move_actions
     rng = np.random.default_rng(seed)
-    p = np.asarray(bot0.probabilities, float)
-    p = p / p.sum()
-    true_lost = P2.get_lost_bot(bot0)
+    belief = np.asarray(starting_bot.probabilities, float)
+    belief = belief / belief.sum()
+    true_lost = P2.get_lost_bot(starting_bot)
     branches = ("P", "A", "C") if control else ("P", "A")
-    res = {k: [] for k in branches}
+    moves_by_branch = {k: [] for k in branches}
     capped = {k: 0 for k in branches}
     for _ in range(reps):
-        lost = tuple(int(x) for x in bot0.cells[rng.choice(len(p), p=p)]) if lost_mode == "belief" else true_lost
-        rseed = int(rng.integers(2 ** 31))
+        if lost_mode == "belief":
+            lost_index = rng.choice(len(belief), p=belief)
+            lost = tuple(int(coord) for coord in starting_bot.cells[lost_index])
+        else:
+            lost = true_lost
+        shared_seed = int(rng.integers(2 ** 31))
+        # Start every branch with the same lost bot location and random seed.
         for branch in branches:
-            b = P2.clone(bot0)
-            P2.set_lost_bot(b, lost)
-            P2.reseed(b, rseed)
+            bot = P2.clone(starting_bot)
+            P2.set_lost_bot(bot, lost)
+            P2.reseed(bot, shared_seed)
+            # Branch A forces the alternative. Branch C forces the recorded target.
             if branch == "A":
-                P2.force_action(b, cand["alt_action"])
+                P2.force_action(bot, candidate["alt_action"])
             elif branch == "C":
-                P2.force_action(b, cand["policy_action"])
-            P2.run_policy(b, max_rounds)
-            capped[branch] += int(not b.found)
-            res[branch].append(b.move_actions - m0)
-    return {k: np.array(v, float) for k, v in res.items()}, capped
+                P2.force_action(bot, candidate["policy_action"])
+            P2.run_policy(bot, max_rounds)
+            capped[branch] += int(not bot.found)
+            moves_by_branch[branch].append(bot.move_actions - starting_moves)
+    return {k: np.array(v, float) for k, v in moves_by_branch.items()}, capped
 
 
 def verify(selected, reps, seed, lost_mode, max_rounds, jobs, control=True):
-    args = [(c, reps, seed * 1_000_003 + i, lost_mode, max_rounds, control) for i, c in enumerate(selected)]
+    simulation_arguments = []
+    for candidate_index, candidate in enumerate(selected):
+        # Give each candidate a separate seed before handing work to the workers.
+        candidate_seed = seed * 1_000_003 + candidate_index
+        simulation_arguments.append((candidate, reps, candidate_seed, lost_mode, max_rounds, control))
     if jobs > 1:
         with Pool(jobs) as pool:
-            outs = pool.map(simulate_candidate, args)
+            simulation_results = pool.map(simulate_candidate, simulation_arguments)
     else:
-        outs = [simulate_candidate(a) for a in args]
+        simulation_results = [simulate_candidate(arguments) for arguments in simulation_arguments]
     rows = []
-    for c, (sims, capped) in zip(selected, outs):
-        d = sims["P"] - sims["A"]  # positive: alternative needs fewer moves
+    for candidate, (moves_by_branch, capped) in zip(selected, simulation_results):
+        move_savings = moves_by_branch["P"] - moves_by_branch["A"]  # positive: alternative needs fewer moves
         row = dict(
-            key=list(c["key"]), round=c["round"], moves_so_far=c["moves_so_far"], group=c["group"],
-            policy_action=list(c["policy_action"]), alt_action=list(c["alt_action"]),
-            dist_policy=c["dist_policy"], dist_alt=c["dist_alt"], n_actions=c["n_actions"],
-            predicted_gain=c["predicted_gain"], q_policy=c["q_policy"], q_alt=c["q_alt"],
-            mean_moves_policy=float(sims["P"].mean()), mean_moves_alt=float(sims["A"].mean()),
-            realized_gain=float(d.mean()), realized_gain_ci95=_ci(d),
-            p_t=paired_t_test(d)["p"], p_wilcoxon=wilcoxon_signed_rank(d)["p"],
+            key=list(candidate["key"]), round=candidate["round"], moves_so_far=candidate["moves_so_far"], group=candidate["group"],
+            policy_action=list(candidate["policy_action"]), alt_action=list(candidate["alt_action"]),
+            dist_policy=candidate["dist_policy"], dist_alt=candidate["dist_alt"], n_actions=candidate["n_actions"],
+            predicted_gain=candidate["predicted_gain"], q_policy=candidate["q_policy"], q_alt=candidate["q_alt"],
+            mean_moves_policy=float(moves_by_branch["P"].mean()), mean_moves_alt=float(moves_by_branch["A"].mean()),
+            realized_gain=float(move_savings.mean()), realized_gain_ci95=_ci(move_savings),
+            p_t=paired_t_test(move_savings)["p"], p_wilcoxon=wilcoxon_signed_rank(move_savings)["p"],
             capped=capped,
         )
-        if "C" in sims:
-            dc = sims["C"] - sims["A"]
-            row.update(mean_moves_control=float(sims["C"].mean()), gain_vs_control=float(dc.mean()),
-                       gain_vs_control_ci95=_ci(dc), p_wilcoxon_vs_control=wilcoxon_signed_rank(dc)["p"],
-                       control_minus_policy=float((sims["C"] - sims["P"]).mean()))
+        # Use the two forced branches to compare targets with the same mechanics.
+        if "C" in moves_by_branch:
+            control_savings = moves_by_branch["C"] - moves_by_branch["A"]
+            row.update(mean_moves_control=float(moves_by_branch["C"].mean()), gain_vs_control=float(control_savings.mean()),
+                       gain_vs_control_ci95=_ci(control_savings), p_wilcoxon_vs_control=wilcoxon_signed_rank(control_savings)["p"],
+                       control_minus_policy=float((moves_by_branch["C"] - moves_by_branch["P"]).mean()))
         rows.append(row)
-    for k in ("p_wilcoxon", "p_wilcoxon_vs_control"):
-        if rows and k in rows[0]:
-            for r, a in zip(rows, holm([r[k] for r in rows])):
-                r[k + "_holm"] = float(a)
+    for pvalue_key in ("p_wilcoxon", "p_wilcoxon_vs_control"):
+        if rows and pvalue_key in rows[0]:
+            for row, adjusted_pvalue in zip(rows, holm([row[pvalue_key] for row in rows])):
+                row[pvalue_key + "_holm"] = float(adjusted_pvalue)
     return rows
 
 
@@ -215,9 +190,7 @@ def _ci(d):
     return [float(d.mean() - 1.96 * se), float(d.mean() + 1.96 * se)]
 
 
-# --------------------------------------------------------------------------
 # Reporting
-# --------------------------------------------------------------------------
 
 def spearman(x, y):
     rx, ry = average_ranks(np.asarray(x)), average_ranks(np.asarray(y))
@@ -242,7 +215,8 @@ def summarize(cands, rows, args):
             pooled_state_level_test=summarize_paired(rg) if len(rs) > 1 else None,
         )
 
-    pg = [r["predicted_gain"] for r in rows]; rg = [r["realized_gain"] for r in rows]
+    pg = [r["predicted_gain"] for r in rows]
+    rg = [r["realized_gain"] for r in rows]
     return dict(
         settings=vars(args) | {"episodes": str(args.episodes), "out": str(args.out)},
         n_screened_states=len(cands),
@@ -302,8 +276,10 @@ def plot(rows, out_dir):
         rs = [r for r in rows if r["group"] == grp]
         if not rs:
             continue
-        x = np.array([r["predicted_gain"] for r in rs]); y = np.array([r["realized_gain"] for r in rs])
-        lo = np.array([r["realized_gain_ci95"][0] for r in rs]); hi = np.array([r["realized_gain_ci95"][1] for r in rs])
+        x = np.array([r["predicted_gain"] for r in rs])
+        y = np.array([r["realized_gain"] for r in rs])
+        lo = np.array([r["realized_gain_ci95"][0] for r in rs])
+        hi = np.array([r["realized_gain_ci95"][1] for r in rs])
         ax.errorbar(x, y, yerr=[y - lo, hi - y], fmt="o", color=col, ms=4, lw=1, label=grp)
     lim = ax.get_xlim()
     ax.plot(lim, lim, ls="--", color="#bbb", lw=1)
@@ -312,89 +288,121 @@ def plot(rows, out_dir):
            title="Does the predicted improvement hold up?")
     ax.legend(frameon=False)
     ax.spines[["top", "right"]].set_visible(False)
-    fig.tight_layout(); fig.savefig(Path(out_dir) / "extension_predicted_vs_realized.png", dpi=150)
+    fig.tight_layout()
+    fig.savefig(Path(out_dir) / "extension_predicted_vs_realized.png", dpi=150)
     plt.close(fig)
 
 
-# --------------------------------------------------------------------------
 
 def main(args):
-    t0 = time.time()
-    out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
+    start_time = time.time()
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
     model = load_model(args.model, args.model_arg)
     pairs = pair_episodes(load_metadata(args.episodes))
-    keys = list(pairs)
+    # Start from the model's held-out scenarios when the model saved a split.
+    scenario_keys = list(pairs)
     if args.scenario_keys == "model" and hasattr(model, "test_keys"):
-        keys = [k for k in keys if k in set(model.test_keys)]
-    elif args.scenario_keys in ("split", "model"):  # model without its own split -> fresh split
-        _, keys = scenario_split(keys, args.test_fraction, args.split_seed)
-    keys = [k for k in keys if pairs[k][IMPROVED]["found"]]
+        held_out_keys = set(model.test_keys)
+        scenario_keys = [key for key in scenario_keys if key in held_out_keys]
+    elif args.scenario_keys in ("split", "model"):
+        _, scenario_keys = scenario_split(scenario_keys, args.test_fraction, args.split_seed)
+
+    # A successful episode gives the actual number of moves left at each state.
+    scenario_keys = [key for key in scenario_keys if pairs[key][IMPROVED]["found"]]
     rng = np.random.default_rng(args.seed)
-    if args.max_episodes and len(keys) > args.max_episodes:
-        keys = [keys[i] for i in sorted(rng.choice(len(keys), args.max_episodes, replace=False))]
+    if args.max_episodes and len(scenario_keys) > args.max_episodes:
+        sampled_indices = rng.choice(len(scenario_keys), args.max_episodes, replace=False)
+        scenario_keys = [scenario_keys[index] for index in sorted(sampled_indices)]
 
-    cands, mism = [], 0
-    for k in keys:
-        c, m = screen_episode(pairs[k][IMPROVED]["path"], args.trials, args.per_episode, rng,
-                              model, args.action_set)
-        cands += c; mism += m
-        print(f"  screened scenario {k[2]}: {len(c)} states", flush=True)
-    if mism:
-        print(f"WARNING: {mism} replayed states did not match the stored snapshot and were skipped")
-    if not cands:
+    candidates = []
+    mismatch_count = 0
+    for scenario_key in scenario_keys:
+        episode_path = pairs[scenario_key][IMPROVED]["path"]
+        screened_candidates, skipped_count = screen_episode(
+            episode_path, args.trials, args.per_episode, rng, model, args.action_set
+        )
+        candidates.extend(screened_candidates)
+        mismatch_count += skipped_count
+        print(f"  screened scenario {scenario_key[2]}: {len(screened_candidates)} states", flush=True)
+    if mismatch_count:
+        print(f"WARNING: {mismatch_count} replayed states did not match the stored snapshot and were skipped")
+    if not candidates:
         raise SystemExit("no candidate states (replay mismatches? see warnings)")
-    print(f"screened {len(cands)} states from {len(keys)} episodes in {time.time()-t0:.0f}s", flush=True)
+    print(
+        f"screened {len(candidates)} states from {len(scenario_keys)} episodes in {time.time()-start_time:.0f}s",
+        flush=True,
+    )
 
-    with open(out / "screened_states.csv", "w") as f:
-        f.write("seed,grid_size,scenario_id,round,moves_so_far,observed_remaining,q_policy,q_alt,predicted_gain\n")
-        for c in cands:
-            f.write(",".join(map(str, (*c["key"], c["round"], c["moves_so_far"], c["observed_remaining"],
-                                       f"{c['q_policy']:.3f}", f"{c['q_alt']:.3f}", f"{c['predicted_gain']:.3f}"))) + "\n")
+    # Keep the scores for every screened state, including ones we won't simulate.
+    with open(out / "screened_states.csv", "w") as csv_file:
+        csv_file.write("seed,grid_size,scenario_id,round,moves_so_far,observed_remaining,q_policy,q_alt,predicted_gain\n")
+        for candidate in candidates:
+            seed, grid_size, scenario_id = candidate["key"]
+            csv_file.write(
+                f"{seed},{grid_size},{scenario_id},{candidate['round']},"
+                f"{candidate['moves_so_far']},{candidate['observed_remaining']},"
+                f"{candidate['q_policy']:.3f},{candidate['q_alt']:.3f},{candidate['predicted_gain']:.3f}\n"
+            )
 
-    order = np.argsort([-c["predicted_gain"] for c in cands])
-    top = [cands[i] for i in order if cands[i]["predicted_gain"] > args.min_gain][: args.top_k]
-    # Controls: states where the model sees no gain; if there are none, the
-    # lower half of predicted gains (excluding the top states).
-    rest = [cands[i] for i in order if cands[i]["predicted_gain"] <= 0]
-    if len(rest) < args.controls:
-        top_ids = {id(c) for c in top}
-        rest = [cands[i] for i in order[len(order) // 2:] if id(cands[i]) not in top_ids]
-    ctl = [rest[i] for i in rng.choice(len(rest), min(args.controls, len(rest)), replace=False)] if rest else []
-    for c in top: c["group"] = "top"
-    for c in ctl: c["group"] = "control"
-    selected = top + ctl
-    print(f"verifying {len(top)} top + {len(ctl)} control states x {args.reps} reps", flush=True)
+    # Rank by predicted moves saved so the most promising states come first.
+    ranked_indices = np.argsort([-candidate["predicted_gain"] for candidate in candidates])
+    ranked_candidates = [candidates[index] for index in ranked_indices]
+    top = [
+        candidate for candidate in ranked_candidates
+        if candidate["predicted_gain"] > args.min_gain
+    ][:args.top_k]
+
+    # Prefer controls with no predicted improvement. Fall back to low-gain states.
+    control_pool = [candidate for candidate in ranked_candidates if candidate["predicted_gain"] <= 0]
+    if len(control_pool) < args.controls:
+        top_ids = {id(candidate) for candidate in top}
+        lower_half = ranked_candidates[len(ranked_candidates) // 2:]
+        control_pool = [candidate for candidate in lower_half if id(candidate) not in top_ids]
+
+    controls = []
+    if control_pool:
+        control_count = min(args.controls, len(control_pool))
+        control_indices = rng.choice(len(control_pool), control_count, replace=False)
+        controls = [control_pool[index] for index in control_indices]
+
+    for candidate in top:
+        candidate["group"] = "top"
+    for candidate in controls:
+        candidate["group"] = "control"
+    selected = top + controls
+    print(f"verifying {len(top)} top + {len(controls)} control states x {args.reps} reps", flush=True)
     rows = verify(selected, args.reps, args.seed, args.lost_bot, args.max_rounds, args.jobs, not args.no_control)
-    s = summarize(cands, rows, args)
-    (out / "extension_results.json").write_text(json.dumps(dict(summary=s, states=rows), indent=2, default=str))
-    (out / "extension_summary.md").write_text(markdown(s, rows))
+    summary = summarize(candidates, rows, args)
+    (out / "extension_results.json").write_text(json.dumps(dict(summary=summary, states=rows), indent=2, default=str))
+    (out / "extension_summary.md").write_text(markdown(summary, rows))
     plot(rows, out)
     print((out / "extension_summary.md").read_text())
-    print(f"done in {time.time()-t0:.0f}s")
+    print(f"done in {time.time()-start_time:.0f}s")
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--episodes", type=Path, default=Path(__file__).resolve().parent / "episodes")
-    ap.add_argument("--model", required=True, help="builtin:path.npz or module:loader")
-    ap.add_argument("--model-arg", default=None, help="argument passed to the loader (e.g. weights path)")
-    ap.add_argument("--out", type=Path, default=Path(__file__).resolve().parent / "results" / "extension")
-    ap.add_argument("--trials", type=int, default=100, help="--trials used when the episodes were generated")
-    ap.add_argument("--scenario-keys", choices=("model", "split", "all"), default="model",
+    parser = argparse.ArgumentParser(description="Test whether predicted moves remaining can help choose better scan targets.", formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--episodes", type=Path, default=Path(__file__).resolve().parent / "episodes")
+    parser.add_argument("--model", required=True, help="builtin:path.npz or module:loader")
+    parser.add_argument("--model-arg", default=None, help="argument passed to the loader (e.g. weights path)")
+    parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parent / "results" / "extension")
+    parser.add_argument("--trials", type=int, default=100, help="--trials used when the episodes were generated")
+    parser.add_argument("--scenario-keys", choices=("model", "split", "all"), default="model",
                     help="which scenarios to screen: the model's held-out ones, a fresh split, or all")
-    ap.add_argument("--test-fraction", type=float, default=0.2)
-    ap.add_argument("--split-seed", type=int, default=0)
-    ap.add_argument("--max-episodes", type=int, default=0, help="cap on screened episodes (0 = no cap)")
-    ap.add_argument("--per-episode", type=int, default=30, help="states screened per episode")
-    ap.add_argument("--action-set", choices=("candidates", "all"), default="candidates",
+    parser.add_argument("--test-fraction", type=float, default=0.2)
+    parser.add_argument("--split-seed", type=int, default=0)
+    parser.add_argument("--max-episodes", type=int, default=0, help="cap on screened episodes (0 = no cap)")
+    parser.add_argument("--per-episode", type=int, default=30, help="states screened per episode")
+    parser.add_argument("--action-set", choices=("candidates", "all"), default="candidates",
                     help="targets scored: the policy's own shortlist, or every open cell")
-    ap.add_argument("--top-k", type=int, default=10)
-    ap.add_argument("--controls", type=int, default=5)
-    ap.add_argument("--min-gain", type=float, default=0.0)
-    ap.add_argument("--reps", type=int, default=100)
-    ap.add_argument("--lost-bot", choices=("belief", "true"), default="belief")
-    ap.add_argument("--max-rounds", type=int, default=5000)
-    ap.add_argument("--no-control", action="store_true", help="skip branch C (saves a third of the time)")
-    ap.add_argument("--jobs", type=int, default=1)
-    ap.add_argument("--seed", type=int, default=0)
-    main(ap.parse_args())
+    parser.add_argument("--top-k", type=int, default=10)
+    parser.add_argument("--controls", type=int, default=5)
+    parser.add_argument("--min-gain", type=float, default=0.0)
+    parser.add_argument("--reps", type=int, default=100)
+    parser.add_argument("--lost-bot", choices=("belief", "true"), default="belief")
+    parser.add_argument("--max-rounds", type=int, default=5000)
+    parser.add_argument("--no-control", action="store_true", help="skip branch C (saves a third of the time)")
+    parser.add_argument("--jobs", type=int, default=1)
+    parser.add_argument("--seed", type=int, default=0)
+    main(parser.parse_args())

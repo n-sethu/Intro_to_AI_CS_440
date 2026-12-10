@@ -6,8 +6,6 @@
 #SBATCH --mem=64G
 #SBATCH --cpus-per-task=32
 
-# Runs the comparison and extension analyses on the generated episodes.
-# Override with env vars, e.g.  MODEL=Project3.regression:load_model MODEL_ARG=Project3/results/model.pt sbatch ...
 set -euo pipefail
 repo_root="${SLURM_SUBMIT_DIR:-$(cd -- "$(dirname -- "$0")/.." && pwd)}"
 cd "$repo_root"
@@ -20,6 +18,7 @@ TRIALS="${TRIALS:-100}"   # must equal the --trials used by generate_episodes
 python3 -u -m Project3.compare_episodes --episodes "$EPISODES" --out "$RESULTS/episode_level"
 python3 -u -m Project3.classify_states --episodes "$EPISODES" --out "$RESULTS/state_level" --per-episode 40
 
+# Train the ridge model when the job has no custom model.
 if [ -z "${MODEL:-}" ]; then
   python3 -u -m Project3.remaining_moves_model --episodes "$EPISODES" --out "$RESULTS/ridge_model.npz"
   MODEL="builtin:$RESULTS/ridge_model.npz"
