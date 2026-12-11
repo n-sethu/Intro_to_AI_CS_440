@@ -5,7 +5,6 @@
 #SBATCH --error=Project3/ai440-analysis-%A_%a.err
 #SBATCH --time=2-00:00:00
 #SBATCH --mem=64G
-#SBATCH --cpus-per-task=32
 
 set -euo pipefail
 
@@ -56,11 +55,12 @@ case "${SLURM_ARRAY_TASK_ID:?Submit with sbatch or set SLURM_ARRAY_TASK_ID to 0,
       model_args+=(--model-arg "$MODEL_ARG")
     fi
 
+    # ilab rejects CPU requests. Set the worker count inside the job instead.
     python3 -u -m Project3.extension --episodes "$EPISODES" "${model_args[@]}" \
       --out "$RESULTS/extension" --trials "$TRIALS" \
       --max-episodes "${EXTENSION_MAX_EPISODES:-40}" --per-episode "${EXTENSION_STATES_PER_EPISODE:-30}" \
       --top-k "${EXTENSION_TOP_K:-10}" --controls "${EXTENSION_CONTROLS:-5}" \
-      --reps "${EXTENSION_REPS:-100}" --jobs "${SLURM_CPUS_PER_TASK:-1}"
+      --reps "${EXTENSION_REPS:-100}" --jobs "${EXTENSION_WORKERS:-32}"
     ;;
   *)
     echo "Unknown analysis task: $SLURM_ARRAY_TASK_ID" >&2
